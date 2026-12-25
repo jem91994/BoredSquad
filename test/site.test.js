@@ -1,11 +1,13 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { countTurns, scramble, solves } from '../cube.js';
+import { mostCleared, rules } from '../solo.js';
 
 const PORT = 4872;
 const SITE = `http://127.0.0.1:${PORT}`;
@@ -16,7 +18,7 @@ let server;
 async function start() {
   server = spawn(process.execPath, ['server.js'], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
-    env: { ...process.env, PORT: String(PORT), DATA_DIR: folder, BOREDSQUAD_KEY: KEY, UGLY_DUCKLING_URL: 'https://duck.example' },
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: folder, GAMES_DIR: folder, BOREDSQUAD_KEY: KEY, UGLY_DUCKLING_URL: 'https://duck.example' },
   });
   server.stderr.pipe(process.stderr);
   await once(server.stdout, 'data');
@@ -27,6 +29,8 @@ async function stop() {
 }
 before(async () => {
   folder = await mkdtemp(join(tmpdir(), 'boredsquad-'));
+  await mkdir(join(folder, 'PaperAirplane', '.git'), { recursive: true });
+  for (const name of ['index.html', 'game.js', 'README.md', '.git/config', '.git/x.js']) await writeFile(join(folder, 'PaperAirplane', name), `this is ${name}`);
   await start();
 });
 after(async () => {
@@ -114,7 +118,8 @@ test('scores need the key and a real pass, count guests for places, and only cou
   await results({ game: 'ugly-duckling', match: 'm3', players: [{ points: 6, pass: ben.pass }, { points: 0, pass: null }] });
 
   const board = (await browser().go('/leaderboard/ugly-duckling')).text.replace(/<[^>]+>|\s+/g, ' ').replace(/ +/g, ' ');
-  assert.match(board, /1 Ben 8 1 2 2 Ana 7 0 1 /);
+  // Ben has more in total, but Ana had the better game.
+  assert.match(board, /1 Ana 7 \w+ \d+ 2 Ben 6 \w+ \d+ /);
   assert.match((await ben.go('/players/ana')).text, /2nd of 5/);
   assert.match((await browser().go('/leaderboard/contact')).text, /Nobody’s on the board yet/);
 });
@@ -146,4 +151,90 @@ test('nothing outside the public folder is served, and odd addresses don’t bre
   for (const path of ['/data/boredsquad.json', '/%2e%2e%2fstore.js', '/..%2fdata%2fgame-key.txt', '/constructor', '/%zz', '/images', '/players', '/play/nope', '/leaderboard/nope', '/x.js']) {
     assert.equal((await browser().go(path)).status, 404, path);
   }
+});
+
+// ---------------------------------------------------------------- single player games
+
+const undo = (turns) => turns.match(/.../g).reverse().map((turn) => turn.slice(0, 2) + (4 - turn[2])).join('');
+async function soloist(name, game) {
+  const me = await member(name);
+  me.ask = async (action, body, origin = SITE) => {
+    const { status, text } = await me.go(`/api/solo/${game}${action}`, body && { method: 'POST', body: JSON.stringify(body), headers: { origin } });
+    return { status, ...JSON.parse(text) };
+  };
+  return me;
+}
+
+test('single player games are served from their folder, but only their web files', async () => {
+  const b = browser();
+  assert.equal((await b.go('/play/paper-dive')).to, '/games/paper-dive/');
+  assert.equal((await b.go('/games/paper-dive')).to, '/games/paper-dive/');
+  assert.equal((await b.go('/games/paper-dive/')).text, 'this is index.html');
+  assert.equal((await b.go('/games/paper-dive/game.js')).text, 'this is game.js');
+  for (const path of ['README.md', '.git/config', '.git/x.js', '%2egit/x.js', 'x%2f..%2f..%2fgame-key.txt', '%2e%2e%2fboredsquad.json']) {
+    assert.equal((await b.go(`/games/paper-dive/${path}`)).status, 404, path);
+  }
+  assert.equal((await b.go('/games/contact/')).status, 404);
+  assert.match((await b.go('/play/rubiks-cube')).text, /ToyPuzzle, belongs next to BoredSquad’s/);
+});
+
+test('only a player’s best single player score is kept, and it’s there next time', async () => {
+  const deb = await soloist('Deb', 'paper-dive');
+  assert.deepEqual(await deb.ask(''), { status: 200, name: 'Deb', best: null });
+  const { run } = await deb.ask('/start', {});
+  assert.deepEqual(await deb.ask('/finish', { run, score: 1 }), { status: 200, best: 1, record: true });
+  assert.deepEqual(await deb.ask('/finish', { run, score: 2 }), { status: 200, best: 2, record: true });
+  assert.deepEqual(await deb.ask('/finish', { run, score: 1 }), { status: 200, best: 2, record: false });
+  await deb.send('/logout', {});
+  assert.deepEqual(await deb.ask(''), { status: 200, name: null, best: null });
+  await deb.send('/login', { name: 'Deb', password: 'correct horse' });
+  assert.equal((await deb.ask('')).best, 2);
+  assert.match((await deb.go('/players/Deb')).text, /Personal best<\/span><b>2 cleared/);
+});
+
+test('single player scores that couldn’t have happened are turned away', async () => {
+  const [eve, fay] = [await soloist('Eve', 'paper-dive'), await soloist('Fay', 'paper-dive')];
+  const { run } = await eve.ask('/start', {});
+  for (const score of [50, 0, -1, 1.5, '1', null]) assert.equal((await eve.ask('/finish', { run, score })).status, 400, String(score));
+  assert.equal((await eve.ask('/finish', { score: 1 })).status, 400);
+  assert.equal((await eve.ask('/finish', { run: `${run}x`, score: 1 })).status, 400);
+  assert.equal((await fay.ask('/finish', { run, score: 1 })).status, 400); // someone else's game
+  assert.equal((await eve.ask('/finish', { run: eve.pass, score: 1 })).status, 400);
+  assert.equal((await eve.ask('/finish', { run, score: 1 }, 'https://evil.example')).status, 403);
+  assert.equal((await browser().send('/api/solo/paper-dive/start', {})).status, 401);
+  assert.equal((await eve.ask('')).best, null);
+  assert.deepEqual([0, 1000, 10_000, 3_600_000].map(mostCleared), [0, 0, 14, 400]);
+});
+
+test('a cube time only counts with turns that solve the scramble it was given', async () => {
+  const gus = await soloist('Gus', 'rubiks-cube');
+  const { run, scramble: given } = await gus.ask('/start', {});
+  const turns = undo(given);
+  assert.equal((await gus.ask('/finish', { run, score: 6000, turns })).status, 400); // 6 seconds haven't gone by
+  const { problem } = rules['rubiks-cube'];
+  const note = { scramble: given };
+  assert.equal(problem({ score: 42_000, turns }, note, 60_000), undefined);
+  assert.equal(problem({ score: 42_000, turns: `${turns}071` }, note, 60_000), undefined); // held another way up
+  for (const wrong of [undefined, '', 'R U', turns.slice(3), `${turns}041`]) assert.match(problem({ score: 42_000, turns: wrong }, note, 60_000), /don’t solve/);
+  for (const score of [4999, 63_000]) assert.match(problem({ score, turns }, note, 60_000), /isn’t possible/);
+  assert.match(problem({ score: 6000, turns: turns + '041043'.repeat(100) }, note, 60_000), /isn’t possible/); // 222 turns in 6 seconds
+});
+
+test('turning a cube', () => {
+  const [right, up] = ['043', '143'];
+  const [back, down] = [undo(right), undo(up)];
+  assert.ok(solves((right + up + back + down).repeat(6)));
+  assert.ok(!solves((right + up + back + down).repeat(5)));
+  assert.equal(countTurns(`${right}071${up}`), 2);
+  for (let i = 0; i < 20; i++) assert.ok(!solves(scramble()));
+});
+
+test('the fastest time leads the cube’s leaderboard', async () => {
+  const [hal, ida] = [await soloist('Hal', 'rubiks-cube'), await soloist('Ida', 'rubiks-cube')];
+  const [a, b] = [await hal.ask('/start', {}), await ida.ask('/start', {})];
+  await new Promise((resolve) => setTimeout(resolve, 3600));
+  assert.equal((await hal.ask('/finish', { run: a.run, score: 5432, turns: undo(a.scramble) })).record, true);
+  assert.equal((await ida.ask('/finish', { run: b.run, score: 5100, turns: undo(b.scramble) })).record, true);
+  const board = (await browser().go('/leaderboard/rubiks-cube')).text.replace(/<[^>]+>|\s+/g, ' ').replace(/ +/g, ' ');
+  assert.match(board, /Fastest solve Date 1 Ida 0:05\.10 \w+ \d+ 2 Hal 0:05\.43 /);
 });

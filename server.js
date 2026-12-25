@@ -3,20 +3,24 @@
 //
 // Each game is its own app with its own server. /play/<id> looks the game up in games.js
 // and redirects to wherever it's running. When a game ends, its server posts the scores
-// to /api/results here.
+// to /api/results here. Single player games are only web pages, so the site serves those
+// itself at /games/<id>/, and they use /api/solo/<id>.
 
 import { createServer } from 'node:http';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { STAY, Limiter, checkPassword, hashPassword, nameProblem, newToken, passwordProblem, readPass, same, tokenKey, writePass } from './accounts.js';
+import { STAY, Limiter, checkPassword, hashPassword, nameProblem, newToken, passwordProblem, readPass, readStart, same, tokenKey, writePass, writeStart } from './accounts.js';
 import { games } from './games.js';
 import * as pages from './pages.js';
+import { kinds } from './scores.js';
+import { rules } from './solo.js';
 import { FileStore } from './store.js';
 
 const PUBLIC = fileURLToPath(new URL('./public', import.meta.url));
 const DATA = process.env.DATA_DIR || fileURLToPath(new URL('./data', import.meta.url));
+const GAMES = process.env.GAMES_DIR || fileURLToPath(new URL('..', import.meta.url)); // where the games' folders are
 const PORT = Number(process.env.PORT) || 8080;
 const COOKIE = 'boredsquad';
 
@@ -61,9 +65,11 @@ const server = createServer(async (request, response) => {
 
     const reading = request.method === 'GET' || request.method === 'HEAD';
     if (!reading && request.method !== 'POST') return reply(response, 405, 'Not allowed');
+    if (reading && parts[0] === 'games') return await gameFile(response, url, parts);
     if (reading && extname(url.pathname)) return await file(response, parts.join('/'));
 
     user = await whoIs(request);
+    if (parts[0] === 'api' && parts[1] === 'solo') return await solo({ request, response, user, parts });
     const visit = { request, response, user, url, parts };
     if (reading) return await (Object.hasOwn(PAGES, parts[0]) ? PAGES[parts[0]] : missing)(visit);
 
@@ -94,9 +100,9 @@ const page = async (response, html, status = 200) => reply(response, status, awa
 /** 303, so that reloading the next page doesn't send the form again. */
 const goTo = (response, address, headers = {}) => reply(response, 303, '', { Location: address, ...headers });
 
-async function file(response, name) {
-  const path = normalize(join(PUBLIC, name));
-  if (!path.startsWith(PUBLIC + sep)) throw nothingHere();
+async function file(response, name, folder = PUBLIC) {
+  const path = normalize(join(folder, name));
+  if (!path.startsWith(folder + sep)) throw nothingHere();
   return reply(response, 200, await readFile(path), { 'Content-Type': TYPES[extname(path)] ?? 'application/octet-stream' });
 }
 
@@ -129,9 +135,9 @@ const PAGES = {
   settings: ({ response, user, url }) => (user ? page(response, pages.settings(user, { done: url.searchParams.has('done') })) : goTo(response, '/login?next=/settings')),
 
   async leaderboard({ response, user, parts: [, id] }) {
-    const game = id ? games.find((g) => g.id === id) : games.find((g) => g.savesScores) ?? games[0];
+    const game = id ? games.find((g) => g.id === id) : games.find((g) => g.scores) ?? games[0];
     if (!game) throw nothingHere();
-    return page(response, pages.leaderboard(user, games, game, await store.leaderboard(game.id)));
+    return page(response, pages.leaderboard(user, games, game, await store.leaderboard(game.id, kinds[game.scores])));
   },
 
   async players({ response, user, parts: [, name] }) {
@@ -139,7 +145,7 @@ const PAGES = {
     if (!person) throw new Problem(404, 'No such player', 'Nobody here goes by that name.');
     const stats = [];
     for (const game of games) {
-      const row = (await store.leaderboard(game.id)).find((r) => r.userId === person.id);
+      const row = (await store.leaderboard(game.id, kinds[game.scores])).find((r) => r.userId === person.id);
       if (row) stats.push({ game, row });
     }
     return page(response, pages.player(user, person, games, stats, await store.recentResults(person.id, 10)));
@@ -267,6 +273,12 @@ async function play({ request, response, user, url, parts: [, id] }) {
   if (!game) throw new Problem(404, 'No such game', 'We don’t have a game at that address.');
   if (url.searchParams.has('login') && !user) return goTo(response, `/login?next=${encodeURIComponent(url.pathname + url.search)}`);
 
+  if (game.folder) {
+    const there = await stat(join(GAMES, game.folder, 'index.html')).catch(() => null);
+    if (!there) throw new Problem(503, `${game.name} isn’t here`, `Its folder, ${game.folder}, belongs next to BoredSquad’s. Put it there, then reload this page.`);
+    return goTo(response, `/games/${game.id}/`);
+  }
+
   const address = new URL(game.address);
   if (address.hostname === 'localhost') {
     if (!(await isRunning(address))) {
@@ -278,8 +290,18 @@ async function play({ request, response, user, url, parts: [, id] }) {
   const room = url.searchParams.get('room') ?? '';
   if (/^[a-z]{4}$/i.test(room)) address.pathname = `/${room.toUpperCase()}`;
   // After the # it stays in the player's browser, and out of server logs.
-  if (game.savesScores) address.hash = user ? `pass=${writePass(await store.secret(), user, game.id)}` : 'guest';
+  if (game.scores) address.hash = user ? `pass=${writePass(await store.secret(), user, game.id)}` : 'guest';
   return reply(response, 302, '', { Location: address.href, 'Cache-Control': 'no-store' });
+}
+
+/** /games/<id>/…, for the games that are only web pages. Nothing else in their folders is served. */
+async function gameFile(response, url, [, id, ...rest]) {
+  const game = games.find((g) => g.id === id && g.folder);
+  if (!game || rest.some((part) => part.startsWith('.'))) throw nothingHere();
+  if (!rest.length) return goTo(response, `${url.pathname}/`); // so that its own links work
+  const name = rest.join('/') || 'index.html';
+  if (!TYPES[extname(name)]) throw nothingHere();
+  return file(response, name, join(GAMES, game.folder));
 }
 
 async function isRunning(address) {
@@ -292,6 +314,49 @@ async function isRunning(address) {
 }
 
 // ---------------------------------------------------------------- scores coming back from a game
+
+const answerer = (response) => (status, body) => reply(response, status, JSON.stringify(body), { 'Content-Type': 'application/json' });
+
+/**
+ * For the single player games, which run in the player's own browser:
+ *   GET  /api/solo/<id>          { name, best }, or { name: null } for a guest
+ *   POST /api/solo/<id>/start    { run, … } with the note to send back at the end
+ *   POST /api/solo/<id>/finish   { run, score, … } in, { best, record } out
+ * What a possible score looks like is in solo.js.
+ */
+async function solo({ request, response, user, parts: [, , id, action] }) {
+  const answer = answerer(response);
+  const game = games.find((g) => g.id === id && g.folder && g.scores);
+  if (!game || !Object.hasOwn(rules, id)) return answer(404, { error: 'No such game' });
+  const kind = kinds[game.scores];
+
+  if (request.method !== 'POST') {
+    if (action) return answer(404, { error: 'Nothing here' });
+    const row = user && (await store.leaderboard(id, kind)).find((r) => r.userId === user.id);
+    return answer(200, { name: user?.name ?? null, best: row?.best ?? null });
+  }
+  if (!fromThisSite(request)) return answer(403, { error: 'That didn’t come from BoredSquad.' });
+  if (!user) return answer(401, { error: 'You’ve been logged out, so that one wasn’t saved.' });
+
+  const secret = await store.secret();
+  if (action === 'start') {
+    const extra = rules[id].start?.() ?? {};
+    return answer(200, { ...extra, run: writeStart(secret, user, id, extra) });
+  }
+  if (action !== 'finish') return answer(404, { error: 'Nothing here' });
+
+  let sent;
+  try {
+    sent = JSON.parse(await readBody(request, 64 * 1024)) ?? {};
+  } catch (error) {
+    return answer(error.status ?? 400, { error: 'BoredSquad couldn’t read that score, so it wasn’t saved.' });
+  }
+  const note = readStart(secret, sent.run, user, id);
+  if (!note) return answer(400, { error: 'That game started too long ago, or on another account, so it wasn’t saved.' });
+  const problem = Number.isSafeInteger(sent.score) && sent.score > 0 ? rules[id].problem(sent, note, Date.now() - note.at) : 'That score isn’t possible, so it wasn’t saved.';
+  if (problem) return answer(400, { error: problem });
+  return answer(200, await store.addSolo(id, user.id, sent.score, kind));
+}
 
 /**
  * The key that shows a score came from one of our games and not from someone making it up.
@@ -317,7 +382,7 @@ async function findGameKey() {
  * Everyone who finished is listed, so places are right. Only the ones with a pass are saved.
  */
 async function takeResults(request, response) {
-  const answer = (status, body) => reply(response, status, JSON.stringify(body), { 'Content-Type': 'application/json' });
+  const answer = answerer(response);
   if (!same(request.headers.authorization, `Bearer ${gameKey}`)) return answer(401, { error: 'Wrong key' });
 
   let body;

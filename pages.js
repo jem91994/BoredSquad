@@ -2,11 +2,10 @@
 // home page are in views/home.html. The rest are short enough to live here.
 
 import { readFile } from 'node:fs/promises';
+import { kinds } from './scores.js';
 import { won } from './store.js';
 
 const escape = (text) => String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const number = (n) => n.toLocaleString('en');
-const plural = (n, word) => `${number(n)} ${word}${n === 1 ? '' : 's'}`;
 const profile = (name) => `/players/${encodeURIComponent(name)}`;
 
 const view = (name) => readFile(new URL(`./views/${name}.html`, import.meta.url), 'utf8');
@@ -90,6 +89,8 @@ export function signup(user, { name = '', next = '', problem } = {}) {
 // ---------------------------------------------------------------- leaderboards
 
 const SHOWN = 50;
+const date = (time, options) => new Date(time).toLocaleDateString('en', options);
+const day = (time) => date(time, { month: 'short', day: 'numeric' });
 
 export function leaderboard(user, games, game, rows) {
   const tabs = games.map((g) => `<a href="/leaderboard/${escape(g.id)}"${g === game ? ' aria-current="page"' : ''}>${escape(g.name)}</a>`).join('');
@@ -97,43 +98,46 @@ export function leaderboard(user, games, game, rows) {
             <tr${row.userId === user?.id ? ' class="you"' : ''}>
               <td>${row.rank}</td>
               <th scope="row"><a href="${profile(row.name)}">${escape(row.name)}</a></th>
-              <td>${number(row.points)}</td><td>${number(row.wins)}</td><td>${number(row.played)}</td>
+              <td>${kinds[game.scores].show(row.best)}</td><td>${day(row.at)}</td>
             </tr>`;
   const mine = rows.slice(SHOWN).filter((row) => row.userId === user?.id);
   const table = `
         <table class="board">
-          <thead><tr><th scope="col"><span class="hidden">Rank</span></th><th scope="col">Player</th><th scope="col">Points</th><th scope="col">Wins</th><th scope="col">Games</th></tr></thead>
+          <thead><tr><th scope="col"><span class="hidden">Rank</span></th><th scope="col">Player</th><th scope="col">${kinds[game.scores]?.best}</th><th scope="col">Date</th></tr></thead>
           <tbody>${[...rows.slice(0, SHOWN), ...mine].map(line).join('')}
           </tbody>
         </table>`;
-  const empty = game.savesScores
-    ? `<div class="empty"><h2>Nobody’s on the board yet</h2><p>Finish a game of ${escape(game.name)} while you’re logged in to be the first.</p><a class="button" href="/play/${escape(game.id)}">Play ${escape(game.name)}</a></div>`
+  const empty = game.scores
+    ? `<div class="empty"><h2>Nobody’s on the board yet</h2><p>Play ${escape(game.name)} while you’re logged in to be the first.</p><a class="button" href="/play/${escape(game.id)}">Play ${escape(game.name)}</a></div>`
     : `<div class="empty"><h2>No scores for ${escape(game.name)} yet</h2><p>${escape(game.name)} doesn’t save scores to BoredSquad so far. You can still play it.</p><a class="button" href="/play/${escape(game.id)}">Play ${escape(game.name)}</a></div>`;
   return layout(user, `${game.name} leaderboard`, `
       <section class="page">
         <h1>Leaderboard</h1>
         <nav class="tabs" aria-label="Games">${tabs}</nav>
         ${rows.length ? table : empty}
-        ${user || !game.savesScores ? '' : `<p>Playing as a guest is fine, but your scores aren’t kept. <a class="link" href="/signup">Create an account</a></p>`}
+        ${user || !game.scores ? '' : `<p>Playing as a guest is fine, but your scores aren’t kept. <a class="link" href="/signup">Create an account</a></p>`}
       </section>`);
 }
 
 // ---------------------------------------------------------------- profiles
 
-const date = (time, options) => new Date(time).toLocaleDateString('en', options);
 const ordinal = (n) => `${n}${{ one: 'st', two: 'nd', few: 'rd' }[new Intl.PluralRules('en', { type: 'ordinal' }).select(n)] ?? 'th'}`;
 
 export function player(user, person, games, stats, recent) {
-  const named = new Map(games.map((game) => [game.id, game.name]));
+  const known = new Map(games.map((game) => [game.id, game]));
   const own = user?.id === person.id;
   const cards = stats.map(({ game, row }) => `
           <li>
             <h2><a href="/leaderboard/${escape(game.id)}">${escape(game.name)}</a></h2>
             <p>${ordinal(row.rank)} on the leaderboard</p>
-            <dl><div><dt>Points</dt><dd>${number(row.points)}</dd></div><div><dt>Wins</dt><dd>${number(row.wins)}</dd></div><div><dt>Games</dt><dd>${number(row.played)}</dd></div><div><dt>Best</dt><dd>${number(row.best)}</dd></div></dl>
+            <dl><div><dt>${kinds[game.scores].best}</dt><dd>${kinds[game.scores].show(row.best)}</dd></div></dl>
           </li>`).join('');
-  const history = recent.map((result) => `
-          <li><span>${escape(named.get(result.game) ?? result.game)}<small>${date(result.at, { month: 'short', day: 'numeric' })}</small></span><span>${won(result) ? 'Won' : ordinal(result.place)} of ${result.players}</span><b>${plural(result.points, 'point')}</b></li>`).join('');
+  const history = recent.map((result) => {
+    const game = known.get(result.game);
+    const how = !result.players ? 'Personal best' : `${won(result) ? 'Won' : ordinal(result.place)} of ${result.players}`;
+    return `
+          <li><span>${escape(game?.name ?? result.game)}<small>${day(result.at)}</small></span><span>${how}</span><b>${kinds[game?.scores ?? 'points'].full(result.points)}</b></li>`;
+  }).join('');
   return layout(user, person.name, `
       <section class="page">
         <h1 class="name">${escape(person.name)}</h1>
