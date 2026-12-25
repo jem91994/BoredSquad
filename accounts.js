@@ -82,19 +82,37 @@ export const tokenKey = (token) => createHash('sha256').update(token).digest('ba
 // hands the player's browser a signed note saying who they are, good for one game.
 // The game sends it back with the score. It can't be used to log in.
 
-const sign = (secret, body) => createHmac('sha256', secret).update(`pass:${body}`).digest('base64url');
+const sign = (secret, kind, body) => createHmac('sha256', secret).update(`${kind}:${body}`).digest('base64url');
 
-export function writePass(secret, user, game) {
-  const body = Buffer.from(JSON.stringify({ id: user.id, name: user.name, game, until: Date.now() + STAY })).toString('base64url');
-  return `${body}.${sign(secret, body)}`;
+function writeNote(secret, kind, note) {
+  const body = Buffer.from(JSON.stringify(note)).toString('base64url');
+  return `${body}.${sign(secret, kind, body)}`;
 }
+
+/** What it says, or null if we didn't write it or it's too old. */
+function readNote(secret, kind, text) {
+  const [body, signature] = String(text ?? '').split('.');
+  if (!signature || !same(signature, sign(secret, kind, body))) return null;
+  const note = JSON.parse(Buffer.from(body, 'base64url'));
+  return note.until > Date.now() ? note : null;
+}
+
+export const writePass = (secret, user, game) => writeNote(secret, 'pass', { id: user.id, name: user.name, game, until: Date.now() + STAY });
 
 /** The id of whoever it belongs to, or null. */
 export function readPass(secret, pass, game) {
-  const [body, signature] = String(pass ?? '').split('.');
-  if (!signature || !same(signature, sign(secret, body))) return null;
-  const note = JSON.parse(Buffer.from(body, 'base64url'));
-  return note.game === game && note.until > Date.now() ? note.id : null;
+  const note = readNote(secret, 'pass', pass);
+  return note?.game === game ? note.id : null;
+}
+
+// Single player games get a note too, saying who started one and when.
+
+export const writeStart = (secret, user, game, extra) => writeNote(secret, 'start', { ...extra, id: user.id, game, at: Date.now(), until: Date.now() + DAY });
+
+/** The note, or null unless this player started this game in the last day. */
+export function readStart(secret, text, user, game) {
+  const note = readNote(secret, 'start', text);
+  return note?.id === user.id && note.game === game ? note : null;
 }
 
 /** Compares two secrets without giving away how much of them matched. */

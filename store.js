@@ -134,23 +134,32 @@ export class FileStore {
     await this.save();
   }
 
-  /** Everyone who has finished this game at least once, best first. Ties share a rank. */
-  async leaderboard(game) {
+  /**
+   * A single player score. Only their best one is kept, since a game can be over in seconds.
+   * Returns the best one, and whether this was it.
+   */
+  async addSolo(game, userId, points, { lowest = false } = {}) {
+    const old = this.data.results.find((result) => result.game === game && result.userId === userId);
+    if (old && !better(points, old.points, lowest)) return { best: old.points, record: false };
+    this.data.results = this.data.results.filter((result) => result !== old);
+    this.data.results.push({ game, at: Date.now(), userId, points });
+    await this.save();
+    return { best: points, record: true };
+  }
+
+  /** Everyone's best single game, best first. Nothing is added up. Ties share a rank. */
+  async leaderboard(game, { lowest = false } = {}) {
     const names = new Map(this.data.users.map((user) => [user.id, user.name]));
     const rows = new Map();
     for (const result of this.data.results) {
       if (result.game !== game) continue;
-      if (!rows.has(result.userId)) rows.set(result.userId, { userId: result.userId, name: names.get(result.userId), points: 0, wins: 0, played: 0, best: -Infinity });
-      const row = rows.get(result.userId);
-      row.points += result.points;
-      row.wins += won(result) ? 1 : 0;
-      row.played++;
-      row.best = Math.max(row.best, result.points);
+      const { userId, points, at } = result;
+      if (rows.has(userId) && !better(points, rows.get(userId).best, lowest)) continue;
+      rows.set(userId, { userId, name: names.get(userId), best: points, at });
     }
-    const list = [...rows.values()].sort((a, b) => b.points - a.points || b.wins - a.wins || a.name.localeCompare(b.name));
+    const list = [...rows.values()].sort((a, b) => (lowest ? a.best - b.best : b.best - a.best) || a.at - b.at);
     list.forEach((row, i) => {
-      const above = list[i - 1];
-      row.rank = above && above.points === row.points && above.wins === row.wins ? above.rank : i + 1;
+      row.rank = list[i - 1]?.best === row.best ? list[i - 1].rank : i + 1;
     });
     return list;
   }
@@ -159,6 +168,8 @@ export class FileStore {
     return this.data.results.filter((result) => result.userId === userId).slice(-limit).reverse();
   }
 }
+
+const better = (a, b, lowest) => (lowest ? a < b : a > b);
 
 /** First place with nothing isn't a win. */
 export const won = ({ place, points }) => place === 1 && points > 0;
